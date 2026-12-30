@@ -1,10 +1,18 @@
 # mautrix-googlechat
-![Languages](https://img.shields.io/github/languages/top/mautrix/googlechat.svg)
-[![License](https://img.shields.io/github/license/mautrix/googlechat.svg)](LICENSE)
-[![Release](https://img.shields.io/github/release/mautrix/googlechat/all.svg)](https://github.com/mautrix/googlechat/releases)
-[![GitLab CI](https://mau.dev/mautrix/googlechat/badges/master/pipeline.svg)](https://mau.dev/mautrix/googlechat/container_registry)
-
 A Matrix-Google Chat puppeting bridge.
+
+## About this fork
+A fork of [mautrix/googlechat](https://github.com/mautrix/googlechat), continuing
+upstream's unfinished Go rewrite (the `megabridge` branch) on the current
+mautrix-go bridgev2 framework, with login through the provisioning API. It is
+not supported by upstream. Image: `ghcr.io/vmd1/googlechat`.
+
+**It has been tested against an imitation of Google Chat only, never against
+Google.** Start with a fresh database: nothing is migrated from the Python
+bridge. See [ROADMAP.md](ROADMAP.md) for what is implemented.
+
+Tests: `go test ./...`. The licence is unchanged (`LICENSE`,
+`LICENSE.exceptions`).
 
 ## Documentation
 All setup and usage instructions are located on
@@ -16,7 +24,7 @@ Some quick links:
 * Basic usage: [Authentication](https://docs.mau.fi/bridges/go/googlechat/authentication.html)
 
 ### Features & Roadmap
-[ROADMAP.md](https://github.com/mautrix/googlechat/blob/v2/ROADMAP.md)
+[ROADMAP.md](ROADMAP.md)
 contains a general overview of what is supported by the bridge.
 
 ## Discussion

@@ -1,66 +1,34 @@
 # Features & roadmap
 
+Checked items are implemented. None has been verified against Google's real
+servers yet.
+
 * Matrix → Google Chat
-  * [ ] Message content
-    * [ ] Text
-    * [ ] Media
-      * [ ] Stickers
-      * [ ] Files
-      * [ ] Voice messages
-      * [ ] Videos
-      * [ ] Images
-      * [ ] Locations
-    * [ ] Formatting
-    * [ ] Threads
-    * [ ] Replies
-  * [ ] Message redactions
-  * [ ] Message reactions
-  * [ ] Message editing (text only)
+  * [x] Text and formatting
+  * [x] Files, images, videos and audio, with captions
+  * [x] Threads and replies
+  * [x] Redactions
+  * [x] Reactions (Unicode emoji)
+  * [x] Editing (messages without attachments)
+  * [x] Typing notifications
+  * [x] Read receipts
+  * [ ] Stickers, locations
   * [ ] Presence
-  * [ ] Typing notifications
-  * [ ] Read receipts
-  * [ ] Membership actions
-    * [ ] Invite
-    * [ ] Join (accept invite)
-    * [ ] Kick
-    * [ ] Leave
-  * [ ] Room metadata changes
-    * [ ] Name
+  * [ ] Membership and room metadata changes
+  * [ ] Starting new chats
 * Google Chat → Matrix
-  * [ ] Message content
-    * [ ] Text
-    * [ ] Media
-      * [ ] Files
-      * [ ] Videos
-      * [ ] Images
-      * [ ] Google Drive file links
-    * [ ] Formatting
-    * [ ] Threads
-    * [ ] Replies
-  * [ ] Message deletions
-  * [ ] Message reactions
-  * [ ] Message editing (text only)
-  * [ ] Message history
+  * [x] Text, formatting and mentions
+  * [x] Attachments, Drive, YouTube and video call links, link previews
+  * [x] Threads and replies
+  * [x] Deletions, reactions (Unicode emoji) and edits
+  * [x] Recent history for new rooms, and messages missed while disconnected
+  * [x] Typing notifications and read receipts
+  * [x] Membership, name, topic and avatar changes
+  * [ ] Older history
+  * [ ] Custom emoji
   * [ ] Presence
-  * [ ] Typing notifications
-  * [ ] Read receipts
-  * [ ] Membership actions
-    * [ ] Invite
-    * [ ] Accept invite
-    * [ ] Join via link
-    * [ ] Remove member
-    * [ ] Leave
-  * [ ] Chat metadata (title) changes
-  * [ ] Initial chat metadata (title)
-  * [ ] Initial user metadata
-    * [ ] Name
-    * [ ] Avatar
 * Misc
-  * [ ] Multi-user support
-  * [ ] Shared group chat portals
-  * [ ] Automatic portal creation
-    * [ ] At startup
-    * [ ] When invited to chat
-    * [ ] When receiving message
-  * [ ] Private chat creation by inviting Matrix puppet of Google Chat user to new room
-  * [ ] Option to use own Matrix account for messages sent from other Google Chat clients
+  * [x] Login through the provisioning API or bot commands
+  * [x] Multiple users
+  * [x] Rooms for recent chats at login, and when a message arrives
+  * [x] End-to-bridge encryption
