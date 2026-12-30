@@ -1,230 +1,176 @@
+// Package gchatfmt converts Google Chat annotations to Matrix HTML.
 package gchatfmt
 
 import (
 	"context"
 	"fmt"
 	"html"
-	"log"
-	"sort"
+	"net/url"
+	"slices"
 	"strings"
+	"unicode/utf16"
 
-	pb "google.golang.org/protobuf/proto"
-	"maunium.net/go/mautrix/bridgev2"
-	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
-	"go.mau.fi/mautrix-googlechat/pkg/gchatmeow"
 	"go.mau.fi/mautrix-googlechat/pkg/gchatmeow/proto"
 )
 
-func Parse(ctx context.Context, portal *bridgev2.Portal,
-	msg *proto.Message) *event.MessageEventContent {
-	if msg.TextBody == "" {
-		return nil
-	}
+// MentionResolver returns the Matrix user for a Google user ID, or an empty
+// string if there isn't one.
+type MentionResolver func(ctx context.Context, userID string) id.UserID
 
+type span struct {
+	start, end int
+	annotation *proto.Annotation
+}
+
+type renderer struct {
+	ctx      context.Context
+	text     []uint16
+	resolve  MentionResolver
+	mentions *event.Mentions
+}
+
+// Parse converts the text of a message.
+func Parse(ctx context.Context, resolve MentionResolver, msg *proto.Message) *event.MessageEventContent {
 	content := &event.MessageEventContent{
-		MsgType: event.MsgText,
-		Body:    msg.TextBody,
+		MsgType:  event.MsgText,
+		Body:     msg.GetTextBody(),
+		Mentions: &event.Mentions{},
 	}
-
-	if len(msg.Annotations) > 0 {
-		utf16Str := gchatmeow.NewUTF16String(msg.TextBody)
-		bodyHtml, err := annotationsToMatrix(ctx, portal, utf16Str, msg.Annotations, 0, 0)
-		if err != nil {
-			log.Printf("[msgconv:gchatfmt] error: annotation conversion error: %#v", err)
+	r := &renderer{ctx: ctx, text: utf16.Encode([]rune(msg.GetTextBody())), resolve: resolve, mentions: content.Mentions}
+	var spans []span
+	for _, annotation := range msg.GetAnnotations() {
+		// Other annotations are chips rendered separately from the text.
+		if annotation.GetChipRenderType() != proto.Annotation_DO_NOT_RENDER {
+			continue
+		} else if annotation.GetFormatMetadata() == nil && annotation.GetUrlMetadata() == nil && annotation.GetUserMentionMetadata() == nil {
+			continue
 		}
-
-		if bodyHtml != "" {
-			content.Format = event.FormatHTML
-			content.FormattedBody = bodyHtml
+		start := max(int(annotation.GetStartIndex()), 0)
+		end := min(start+int(annotation.GetLength()), len(r.text))
+		if end > start {
+			spans = append(spans, span{start, end, annotation})
 		}
 	}
-
+	if len(spans) == 0 {
+		return content
+	}
+	content.Format = event.FormatHTML
+	content.FormattedBody = r.render(0, len(r.text), spans, false)
 	return content
 }
 
-func normalizeAnnotations(annotations []*proto.Annotation) []*proto.Annotation {
-	if len(annotations) == 0 {
-		return annotations
+func (r *renderer) escape(start, end int, pre bool) string {
+	escaped := html.EscapeString(string(utf16.Decode(r.text[start:end])))
+	if !pre {
+		escaped = strings.ReplaceAll(escaped, "\n", "<br/>")
 	}
-
-	sort.Slice(annotations, func(i, j int) bool {
-		if annotations[i].StartIndex == annotations[j].StartIndex {
-			return annotations[i].Length > annotations[j].Length
-		}
-		return annotations[i].StartIndex < annotations[j].StartIndex
-	})
-
-	i := 0
-	insertAnnotations := make([]*proto.Annotation, 0)
-
-	for i < len(annotations) {
-		cur := annotations[i]
-		end := cur.StartIndex + cur.Length
-
-		foundBreak := false
-		for i2, annotation := range annotations[i+1:] {
-			if annotation.StartIndex >= end {
-				newAnnotations := make([]*proto.Annotation, 0, len(annotations)+len(insertAnnotations))
-				newAnnotations = append(newAnnotations, annotations[:i+1+i2]...)
-				newAnnotations = append(newAnnotations, insertAnnotations...)
-				newAnnotations = append(newAnnotations, annotations[i+1+i2:]...)
-				annotations = newAnnotations
-				insertAnnotations = make([]*proto.Annotation, 0)
-				i += 1 + i2
-				foundBreak = true
-				break
-			} else if annotation.StartIndex+annotation.Length > end {
-				annotationCopy := pb.Clone(annotation).(*proto.Annotation)
-				annotation.Length = end - annotation.StartIndex
-				annotationCopy.StartIndex = annotationCopy.StartIndex + annotation.Length
-				annotationCopy.Length = annotationCopy.Length - annotation.Length
-				insertAnnotations = append(insertAnnotations, annotationCopy)
-			}
-		}
-
-		if !foundBreak {
-			i++
-		}
-	}
-
-	if len(insertAnnotations) > 0 {
-		annotations = append(annotations, insertAnnotations...)
-	}
-
-	return annotations
+	return escaped
 }
 
-func escape(text gchatmeow.UTF16String) string {
-	return html.EscapeString(text.String())
+func isList(s span) bool {
+	return s.annotation.GetFormatMetadata().GetFormatType() == proto.FormatMetadata_BULLETED_LIST
 }
 
-func annotationsToMatrix(
-	ctx context.Context,
-	portal *bridgev2.Portal,
-	text gchatmeow.UTF16String,
-	annotations []*proto.Annotation,
-	offset int32,
-	length int32,
-) (string, error) {
-	if len(annotations) == 0 {
-		return escape(text), nil
+// compareSpans sorts by start, then the longest first, with lists outside
+// everything else covering the same text.
+func compareSpans(a, b span) int {
+	switch {
+	case a.start != b.start:
+		return a.start - b.start
+	case a.end != b.end:
+		return b.end - a.end
+	case isList(a) != isList(b):
+		if isList(a) {
+			return -1
+		}
+		return 1
 	}
+	return 0
+}
 
-	textLen := len(text)
-	if length == 0 {
-		length = int32(textLen)
-	}
-
-	bodyHtml := strings.Builder{}
-	var lastOffset int32 = 0
-
-	annotations = normalizeAnnotations(annotations)
-
-	for i, annotation := range annotations {
-		if annotation.StartIndex >= offset+length {
-			break
-		} else if annotation.ChipRenderType != proto.Annotation_DO_NOT_RENDER {
-			// Annotations with "RENDER" type are rendered separately
-			continue
-		}
-
-		// Overlapping annotations should be removed by NormalizeAnnotations
-		if annotation.StartIndex+annotation.Length > offset+length {
-			return "", fmt.Errorf("annotation extends beyond text bounds")
-		}
-
-		relativeOffset := annotation.StartIndex - offset
-		if relativeOffset > lastOffset {
-			bodyHtml.WriteString(escape(text[lastOffset:relativeOffset]))
-		} else if relativeOffset < lastOffset {
-			continue
-		}
-
-		skipEntity := false
-		entityText, err := annotationsToMatrix(
-			ctx,
-			portal,
-			text[relativeOffset:relativeOffset+annotation.Length],
-			annotations[i+1:],
-			annotation.StartIndex,
-			annotation.Length,
-		)
-		if err != nil {
-			return "", err
-		}
-
-		if annotation.GetFormatMetadata() != nil {
-			switch annotation.GetFormatMetadata().FormatType {
-			case proto.FormatMetadata_HIDDEN:
-				// Don't append the text
-			case proto.FormatMetadata_BOLD:
-				fmt.Fprintf(&bodyHtml, "<strong>%s</strong>", entityText)
-			case proto.FormatMetadata_ITALIC:
-				fmt.Fprintf(&bodyHtml, "<em>%s</em>", entityText)
-			case proto.FormatMetadata_UNDERLINE:
-				fmt.Fprintf(&bodyHtml, "<u>%s</u>", entityText)
-			case proto.FormatMetadata_STRIKE:
-				fmt.Fprintf(&bodyHtml, "<del>%s</del>", entityText)
-			case proto.FormatMetadata_MONOSPACE:
-				fmt.Fprintf(&bodyHtml, "<code>%s</code>", entityText)
-			case proto.FormatMetadata_MONOSPACE_BLOCK:
-				fmt.Fprintf(&bodyHtml, "<pre><code>%s</code></pre>", entityText)
-			case proto.FormatMetadata_FONT_COLOR:
-				rgbInt := annotation.GetFormatMetadata().GetFontColor()
-				color := (rgbInt + 1<<31) & 0xFFFFFF
-				fmt.Fprintf(&bodyHtml, "<font color='#%06x'>%s</font>", color, entityText)
-			case proto.FormatMetadata_BULLETED_LIST_ITEM:
-				fmt.Fprintf(&bodyHtml, "<li>%s</li>", entityText)
-			case proto.FormatMetadata_BULLETED_LIST:
-				fmt.Fprintf(&bodyHtml, "<ul>%s</ul>", entityText)
-			default:
-				skipEntity = true
+// render renders text[start:end]. Spans must be within that range. Overlapping
+// ones are split so that the tags nest.
+func (r *renderer) render(start, end int, spans []span, pre bool) string {
+	slices.SortStableFunc(spans, compareSpans)
+	var out strings.Builder
+	pos := start
+	for len(spans) > 0 {
+		current := spans[0]
+		var children, later []span
+		for _, s := range spans[1:] {
+			if s.start >= current.end {
+				later = append(later, s)
+				continue
 			}
-		} else if annotation.GetUrlMetadata() != nil {
-			fmt.Fprintf(&bodyHtml, "<a href='%s'>%s</a>", annotation.GetUrlMetadata().Url.Url, entityText)
-		} else if annotation.GetUserMentionMetadata() != nil {
-			if annotation.GetUserMentionMetadata().Type == proto.UserMentionMetadata_MENTION_ALL {
-				bodyHtml.WriteString("@room")
-			} else {
-				gcid := annotation.GetUserMentionMetadata().Id.Id
-				dmPortals, err := portal.Bridge.GetDMPortalsWith(ctx, networkid.UserID(gcid))
-				if err != nil {
-					return "", err
-				}
-
-				if len(dmPortals) != 0 {
-					fmt.Fprintf(&bodyHtml,
-						`<a href="%s">%s</a>`,
-						dmPortals[0].MXID.URI().MatrixToURL(),
-						dmPortals[0].Name,
-					)
-				} else {
-					userLogin := portal.Bridge.GetCachedUserLoginByID(networkid.UserLoginID(gcid))
-					if userLogin != nil {
-						fmt.Fprintf(&bodyHtml,
-							`<a href="%s">%s</a>`,
-							userLogin.UserMXID.URI().MatrixToURL(),
-							entityText,
-						)
-
-					} else {
-						bodyHtml.WriteString(entityText)
-					}
-				}
+			children = append(children, span{s.start, min(s.end, current.end), s.annotation})
+			if s.end > current.end {
+				later = append(later, span{current.end, s.end, s.annotation})
 			}
-		} else {
-			skipEntity = true
 		}
-
-		if skipEntity {
-			lastOffset = relativeOffset
-		} else {
-			lastOffset = relativeOffset + annotation.Length
-		}
+		spans = later
+		slices.SortStableFunc(spans, compareSpans)
+		out.WriteString(r.escape(pos, current.start, pre))
+		out.WriteString(r.wrap(current, children, pre))
+		pos = current.end
 	}
+	out.WriteString(r.escape(pos, end, pre))
+	return out.String()
+}
 
-	bodyHtml.WriteString(escape(text[lastOffset:]))
-	return bodyHtml.String(), nil
+func (r *renderer) wrap(s span, children []span, pre bool) string {
+	format := s.annotation.GetFormatMetadata()
+	if format.GetFormatType() == proto.FormatMetadata_HIDDEN {
+		return ""
+	}
+	isPre := format.GetFormatType() == proto.FormatMetadata_MONOSPACE_BLOCK
+	inner := r.render(s.start, s.end, children, pre || isPre)
+	tag := func(name string) string { return "<" + name + ">" + inner + "</" + name + ">" }
+	if format != nil {
+		switch format.GetFormatType() {
+		case proto.FormatMetadata_BOLD:
+			return tag("strong")
+		case proto.FormatMetadata_ITALIC:
+			return tag("em")
+		case proto.FormatMetadata_UNDERLINE:
+			return tag("u")
+		case proto.FormatMetadata_STRIKE:
+			return tag("del")
+		case proto.FormatMetadata_MONOSPACE, proto.FormatMetadata_SOURCE_CODE:
+			return tag("code")
+		case proto.FormatMetadata_MONOSPACE_BLOCK:
+			return "<pre><code>" + inner + "</code></pre>"
+		case proto.FormatMetadata_FONT_COLOR:
+			color := uint32(int64(format.GetFontColor())+(1<<31)) & 0xFFFFFF
+			return fmt.Sprintf(`<font color="#%06x">%s</font>`, color, inner)
+		case proto.FormatMetadata_BULLETED_LIST:
+			return tag("ul")
+		case proto.FormatMetadata_BULLETED_LIST_ITEM:
+			return tag("li")
+		}
+		return inner
+	} else if meta := s.annotation.GetUrlMetadata(); meta != nil {
+		target, err := url.Parse(meta.GetUrl().GetUrl())
+		if err != nil || !slices.Contains([]string{"http", "https", "mailto"}, target.Scheme) {
+			return inner
+		}
+		return fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(target.String()), inner)
+	} else if meta := s.annotation.GetUserMentionMetadata(); meta != nil {
+		if meta.GetType() == proto.UserMentionMetadata_MENTION_ALL {
+			r.mentions.Room = true
+			return "@room"
+		}
+		if r.resolve == nil {
+			return inner
+		}
+		mxid := r.resolve(r.ctx, meta.GetId().GetId())
+		if mxid == "" {
+			return inner
+		}
+		r.mentions.Add(mxid)
+		return fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(mxid.URI().MatrixToURL()), inner)
+	}
+	return inner
 }

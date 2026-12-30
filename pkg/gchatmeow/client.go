@@ -4,274 +4,211 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"mime"
 	"net/http"
 	"net/url"
-	"os"
+	"path"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"go.mau.fi/util/pblite"
 	pb "google.golang.org/protobuf/proto"
 
 	"go.mau.fi/mautrix-googlechat/pkg/gchatmeow/proto"
 )
 
 const (
-	uploadURL = "https://chat.google.com/uploads"
-	apiKey    = "AIzaSyD7InnYR3VKdb4j2rMUEbTCIr2VyEazl6k"
-	gcBaseURL = "https://chat.google.com/u/0"
+	baseURL = "https://chat.google.com/u/0"
+	// The xsrf token is refreshed when older than this.
+	tokenLifetime = 12 * time.Hour
 )
 
-var (
-	wizPattern = regexp.MustCompile(`>window.WIZ_global_data = ({.+?});</script>`)
-	logger     = log.New(os.Stdout, "client: ", log.LstdFlags)
-)
+var wizPattern = regexp.MustCompile(`>window\.WIZ_global_data = (\{.+?\});</script>`)
 
+// Client is a Google Chat web client.
 type Client struct {
-	session          *Session
-	channel          *Channel
-	maxRetries       int
-	retryBackoffBase int
+	// MaxRetries and RetryBackoff configure long polling retries.
+	MaxRetries   int
+	RetryBackoff time.Duration
 
-	// Events
-	OnConnect     *Event
-	OnReconnect   *Event
-	OnDisconnect  *Event
-	OnStreamEvent *Event
+	session *session
 
-	// State
-	gcRequestHeader  *proto.RequestHeader
-	apiReqID         int64
-	xsrfToken        string
-	lastTokenRefresh float64
-
-	// Mutex for thread safety
-	mu sync.RWMutex
+	mu           sync.Mutex
+	xsrfToken    string
+	tokenFetched time.Time
+	requestID    int64
 }
 
-func NewClient(cookies *Cookies, userAgent string, maxRetries, retryBackoffBase int) *Client {
-	if maxRetries == 0 {
-		maxRetries = 5
+// NewClient creates a client for the given cookies. An empty user agent means
+// DefaultUserAgent.
+func NewClient(cookies Cookies, userAgent string) *Client {
+	return &Client{
+		MaxRetries:   3,
+		RetryBackoff: 2 * time.Second,
+		session:      newSession(cookies, userAgent),
 	}
-	if retryBackoffBase == 0 {
-		retryBackoffBase = 2
-	}
-
-	session, err := NewSession(cookies, userAgent, os.Getenv("HTTP_PROXY"))
-
-	if err != nil {
-		return nil
-	}
-	c := &Client{
-		maxRetries:       maxRetries,
-		retryBackoffBase: retryBackoffBase,
-		lastTokenRefresh: -86400,
-
-		// Initialize channels for events
-		OnConnect:     &Event{},
-		OnReconnect:   &Event{},
-		OnDisconnect:  &Event{},
-		OnStreamEvent: &Event{},
-
-		session: session,
-
-		gcRequestHeader: &proto.RequestHeader{
-			ClientType:    proto.RequestHeader_WEB,
-			ClientVersion: int64(2440378181258),
-			ClientFeatureCapabilities: &proto.ClientFeatureCapabilities{
-				SpamRoomInvitesLevel: proto.ClientFeatureCapabilities_FULLY_SUPPORTED,
-			},
-		},
-	}
-
-	return c
 }
 
-func (c *Client) Connect(ctx context.Context, maxAge time.Duration) error {
-	c.apiReqID = 0
-
-	if time.Now().Unix()-int64(c.lastTokenRefresh) > 86400 {
-		logger.Println("Refreshing xsrf token before connecting")
-		if err := c.RefreshTokens(ctx); err != nil {
-			return fmt.Errorf("failed to refresh tokens: %w", err)
-		}
-	}
-
-	channel, err := NewChannel(c.session, c.maxRetries, c.retryBackoffBase)
-	if err != nil {
-		return err
-	}
-	c.channel = channel
-
-	// Set up event forwarding
-	c.channel.OnConnect.AddObserver(func(interface{}) {
-		c.OnConnect.Fire(nil)
-	})
-	c.channel.OnReceiveArray.AddObserver(c.onReceiveArray)
-
-	go c.channel.Listen(ctx, maxAge)
-	return nil
+// SetTransport replaces the HTTP transport, for tests.
+func (c *Client) SetTransport(transport http.RoundTripper) {
+	c.session.client.Transport = transport
+	c.session.external.Transport = transport
 }
 
+// Cookies returns the current cookie values.
+func (c *Client) Cookies() Cookies {
+	return c.session.Cookies()
+}
+
+// RefreshTokens checks that the cookies work and fetches a new xsrf token.
 func (c *Client) RefreshTokens(ctx context.Context) error {
-	params := url.Values{
+	res, err := c.session.fetch(ctx, requestTimeout, http.MethodGet, baseURL+"/mole/world", url.Values{
 		"origin": {"https://mail.google.com"},
 		"shell":  {"9"},
 		"hl":     {"en"},
 		"wfi":    {"gtn-roster-iframe-id"},
 		"hs":     {`["h_hs",null,null,[1,0],null,null,"gmail.pinto-server_20230730.06_p0",1,null,[15,38,36,35,26,30,41,18,24,11,21,14,6],null,null,"3Mu86PSulM4.en..es5",0,null,null,[0]]`},
-	}
-
-	headers := http.Header{
-		"authority": {"chat.google.com"},
-		"referer":   {"https://mail.google.com/"},
-	}
-
-	resp, err := c.session.Fetch(ctx, http.MethodGet, fmt.Sprintf("%s/mole/world", gcBaseURL), params, headers, true, nil)
+	}, http.Header{"Referer": {"https://mail.google.com/"}}, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to fetch tokens: %w", err)
 	}
-
-	matches := wizPattern.FindSubmatch(resp.Body)
-	if len(matches) != 2 {
+	switch res.URL.Hostname() {
+	case "accounts.google.com", "workspace.google.com":
+		return ErrNotLoggedIn
+	}
+	match := wizPattern.FindSubmatch(res.Body)
+	if match == nil {
 		return fmt.Errorf("didn't find WIZ_global_data in /mole/world response")
 	}
-
-	var wizData struct {
-		QwAQke string `json:"qwAQke"`
-		SMqcke string `json:"SMqcke"`
+	var data struct {
+		App  string `json:"qwAQke"`
+		XSRF string `json:"SMqcke"`
 	}
-	if err := json.Unmarshal(matches[1], &wizData); err != nil {
-		return fmt.Errorf("non-JSON WIZ_global_data in /mole/world response: %w", err)
+	if err = json.Unmarshal(match[1], &data); err != nil {
+		return fmt.Errorf("invalid WIZ_global_data in /mole/world response: %w", err)
 	}
-
-	if wizData.QwAQke == "AccountsSignInUi" {
-		// return ErrNotLoggedIn
-		return fmt.Errorf("ErrNotLoggedIn")
+	if data.App == "AccountsSignInUi" || data.XSRF == "" {
+		return ErrNotLoggedIn
 	}
-
 	c.mu.Lock()
-	c.xsrfToken = wizData.SMqcke
-	c.lastTokenRefresh = float64(time.Now().Unix())
+	c.xsrfToken, c.tokenFetched = data.XSRF, time.Now()
 	c.mu.Unlock()
-
 	return nil
 }
 
-func (c *Client) onReceiveArray(arg interface{}) {
-	array, ok := arg.([]interface{})
-	if !ok {
-		log.Printf("[gchatmeow:client] error: expected arg to be any, got %T: %#v", array[0], array[0])
-		return
+func (c *Client) requestHeader() *proto.RequestHeader {
+	return &proto.RequestHeader{
+		ClientType:    proto.RequestHeader_WEB.Enum(),
+		ClientVersion: pb.Int64(2440378181258),
+		ClientFeatureCapabilities: &proto.ClientFeatureCapabilities{
+			SpamRoomInvitesLevel: proto.ClientFeatureCapabilities_FULLY_SUPPORTED.Enum(),
+		},
 	}
-
-	if len(array) == 0 {
-		log.Printf("[gchatmeow:client] error: got empty array")
-		return
-	}
-
-	// Check for noop (keep-alive)
-	if str, ok := array[0].(string); ok && str == "noop" {
-		return // Ignore keep-alive
-	}
-
-	// Get the data from array
-	data, ok := array[0].([]interface{})
-	if !ok {
-		log.Printf("[gchatmeow:client] error: expected array[0] to be any, got %T: %#v", array[0], array[0])
-	}
-
-	bytes, err := json.Marshal(data)
-	if err != nil {
-		log.Printf("[gchatmeow:client] error: failed to marshal data to json: %#v", err)
-		return
-	}
-
-	// Create and decode protobuf response
-	resp := &proto.StreamEventsResponse{}
-	if err := pblite.Unmarshal(bytes, resp); err != nil {
-		fmt.Println(fmt.Errorf("failed to decode proto: %w", err))
-		return
-	}
-
-	log.Printf("[gchatmeow:client] stream event response: %#v", resp)
-
-	// Process each event body
-	for _, evt := range c.SplitEventBodies(resp.GetEvent()) {
-		log.Printf("[gchatmeow:client] dispatching stream event: %#v", evt.String())
-		c.OnStreamEvent.Fire(evt)
-	}
-
 }
 
-func (c *Client) SplitEventBodies(evt *proto.Event) []*proto.Event {
+// SplitEventBodies turns an event with several bodies into several events.
+func SplitEventBodies(evt *proto.Event) (events []*proto.Event) {
 	if evt == nil {
 		return nil
 	}
-
-	var events []*proto.Event
-
-	// Handle embedded bodies
-	embeddedBodies := evt.GetBodies()
-	if len(embeddedBodies) > 0 {
-		// Clear the bodies field in the original event
-		evt.Bodies = nil
+	bodies := evt.Bodies
+	base := pb.Clone(evt).(*proto.Event)
+	base.Bodies = nil
+	if base.Body != nil {
+		events = append(events, base)
 	}
-
-	// If there's a body in the main event, include it
-	if evt.Body != nil {
-		events = append(events, pb.Clone(evt).(*proto.Event))
+	for _, body := range bodies {
+		clone := pb.Clone(base).(*proto.Event)
+		clone.Body = pb.Clone(body).(*proto.Event_EventBody)
+		clone.Type = body.EventType
+		events = append(events, clone)
 	}
-
-	// Process each embedded body
-	for _, body := range embeddedBodies {
-		evtCopy := pb.Clone(evt).(*proto.Event)
-		evtCopy.Body = pb.Clone(body).(*proto.Event_EventBody)
-		evtCopy.Type = body.GetEventType()
-		events = append(events, evtCopy)
-	}
-
-	return events
+	return
 }
 
-func (c *Client) GetSelf(ctx context.Context) (*proto.User, error) {
-	status, err := c.getSelfUserStatus(ctx)
+// Download is a downloaded file.
+type Download struct {
+	Data     []byte
+	MimeType string
+	FileName string
+}
+
+// Download fetches an attachment or image. Cookies are only sent to Google
+// hosts, and other hosts must have public addresses.
+func (c *Client) Download(ctx context.Context, rawURL string, maxSize int64) (*Download, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	current, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	gcid := status.UserStatus.UserId.Id
-	log.Printf("[gchatmeow:client] attempting to get self (gcid: %#v)", gcid)
-	members, err := c.GetMembers(ctx, []string{gcid})
-	if err != nil {
-		return nil, err
+	if current.Scheme == "" {
+		current.Scheme = "https"
 	}
-	return members.Members[0].GetUser(), nil
-}
-
-func (c *Client) Sync(ctx context.Context) (*proto.PaginatedWorldResponse, error) {
-	return c.paginatedWorld(ctx)
-}
-
-func (c *Client) DownloadAttachment(ctx context.Context, attUrl *url.URL) (*http.Response, error) {
-	urlStr := attUrl.String()
-	if strings.HasSuffix(attUrl.Host, ".google.com") {
-		resp, err := c.session.FetchRaw(ctx, http.MethodGet, urlStr, nil, nil, false, nil)
-		if err != nil {
-			return nil, err
-		}
-		if slices.Contains([]int{301, 302, 307, 308}, resp.StatusCode) {
-			redirected, err := url.Parse(resp.Header.Get("Location"))
+	// Redirects are followed manually to add cookies back when redirected from
+	// googleusercontent.com to chat.google.com.
+	for range 10 {
+		var resp *http.Response
+		if isGoogleURL(current) {
+			noRedirect := *c.session.client
+			noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			resp, err = c.session.do(ctx, &noRedirect, http.MethodGet, current.String(), nil, nil, nil)
+		} else if current.Scheme != "https" {
+			return nil, fmt.Errorf("refusing to download over %q", current.Scheme)
+		} else {
+			noRedirect := *c.session.external
+			noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			var req *http.Request
+			req, err = http.NewRequestWithContext(ctx, http.MethodGet, current.String(), nil)
 			if err != nil {
 				return nil, err
 			}
-			return c.DownloadAttachment(ctx, redirected)
+			req.Header.Set("User-Agent", c.session.userAgent)
+			resp, err = noRedirect.Do(req)
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch resp.StatusCode {
+		case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+			location, err := resp.Location()
+			_ = resp.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			current = location
+		case http.StatusOK:
+			return readDownload(resp, current, maxSize)
+		default:
+			_ = resp.Body.Close()
+			return nil, &StatusError{Status: resp.StatusCode, Reason: http.StatusText(resp.StatusCode)}
 		}
 	}
+	return nil, fmt.Errorf("too many redirects")
+}
 
-	// External attachment
-	return http.Get(urlStr)
+func readDownload(resp *http.Response, source *url.URL, maxSize int64) (*Download, error) {
+	defer resp.Body.Close()
+	if resp.ContentLength > maxSize {
+		return nil, ErrFileTooLarge
+	}
+	data, err := readLimited(resp.Body, maxSize)
+	if err != nil {
+		return nil, err
+	}
+	dl := &Download{Data: data, MimeType: resp.Header.Get("Content-Type")}
+	if _, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition")); err == nil {
+		dl.FileName = params["filename"]
+	}
+	if dl.FileName == "" {
+		if base := path.Base(source.Path); base != "/" && base != "." && base != "get_attachment_url" {
+			dl.FileName = base
+		}
+	}
+	if dl.MimeType == "" {
+		dl.MimeType = http.DetectContentType(data)
+	}
+	dl.MimeType, _, _ = strings.Cut(dl.MimeType, ";")
+	return dl, nil
 }

@@ -315,7 +315,7 @@ func (parser *HTMLParser) basicFormatToString(node *html.Node, ctx Context) *Ent
 	case "s", "del", "strike":
 		return str.Format(StyleStrikethrough)
 	case "u", "ins":
-		return str
+		return str.Format(StyleUnderline)
 	case "tt", "code":
 		return str.Format(StyleMonospace)
 	}
@@ -354,6 +354,9 @@ func (parser *HTMLParser) linkToString(node *html.Node, ctx Context) *EntityStri
 			// Mention not allowed, use name as-is
 			return str
 		}
+		if parser.GetUIDFromMXID == nil {
+			return str
+		}
 		u := parser.GetUIDFromMXID(ctx.Ctx, mxid)
 		if u == "" {
 			return str
@@ -365,7 +368,21 @@ func (parser *HTMLParser) linkToString(node *html.Node, ctx Context) *EntityStri
 	if str.String.String() == href {
 		return str
 	}
+	if strings.HasPrefix(href, "https://") || strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "mailto:") {
+		return str.Format(Link{URL: href})
+	}
 	return str.AppendString(fmt.Sprintf(" (%s)", href))
+}
+
+// textToString turns @room into Google Chat's @all mention.
+func (parser *HTMLParser) textToString(text string, ctx Context) *EntityString {
+	before, after, found := strings.Cut(text, "@room")
+	if !found || ctx.PreserveWhitespace || ctx.AllowedMentions == nil || !ctx.AllowedMentions.Room {
+		return NewEntityString(text)
+	}
+	return NewEntityString(before).
+		Append(NewEntityString("@all").Format(MentionAll{})).
+		Append(parser.textToString(after, ctx))
 }
 
 func (parser *HTMLParser) tagToString(node *html.Node, ctx Context) *EntityString {
@@ -408,7 +425,7 @@ func (parser *HTMLParser) singleNodeToString(node *html.Node, ctx Context) Tagge
 		if !ctx.PreserveWhitespace {
 			node.Data = strings.Replace(node.Data, "\n", "", -1)
 		}
-		return TaggedString{NewEntityString(node.Data), "text"}
+		return TaggedString{parser.textToString(node.Data, ctx), "text"}
 	case html.ElementNode:
 		return TaggedString{parser.tagToString(node, ctx), node.Data}
 	case html.DocumentNode:

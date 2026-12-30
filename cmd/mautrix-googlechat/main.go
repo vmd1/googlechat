@@ -16,24 +16,25 @@
 package main
 
 import (
-	"go.mau.fi/mautrix-googlechat/pkg/connector"
-
 	"maunium.net/go/mautrix/bridgev2/matrix/mxmain"
+
+	"go.mau.fi/mautrix-googlechat/pkg/connector"
 )
 
+// Information to find out exactly which commit the bridge was built from.
+// These are filled at build time with the -X linker flag.
 var (
 	Tag       = "unknown"
 	Commit    = "unknown"
 	BuildTime = "unknown"
 )
 
-// var c = &connector.GCConnector{}
 var m = mxmain.BridgeMain{
-	Name:        "googlechat",
+	Name:        "mautrix-googlechat",
 	Description: "A Matrix-Google Chat puppeting bridge",
-	URL:         "https://github.com/mautrix/googlechat",
-	Version:     "0.6.0",
-	Connector:   &connector.GChatConnector{},
+	URL:         "https://github.com/vmd1/googlechat",
+	Version:     "26.12",
+	Connector:   &connector.Connector{},
 }
 
 func main() {

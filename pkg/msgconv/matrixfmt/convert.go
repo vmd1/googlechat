@@ -2,6 +2,8 @@ package matrixfmt
 
 import (
 	"context"
+	"html"
+	"strings"
 
 	"maunium.net/go/mautrix/event"
 
@@ -10,7 +12,14 @@ import (
 
 func Parse(ctx context.Context, parser *HTMLParser, content *event.MessageEventContent) (string, []*proto.Annotation) {
 	if content.Format != event.FormatHTML {
-		return content.Body, nil
+		if content.Mentions == nil || !content.Mentions.Room || !strings.Contains(content.Body, "@room") {
+			return content.Body, nil
+		}
+		content = &event.MessageEventContent{
+			Format:        event.FormatHTML,
+			FormattedBody: strings.ReplaceAll(html.EscapeString(content.Body), "\n", "<br>"),
+			Mentions:      content.Mentions,
+		}
 	}
 	parseCtx := NewContext(ctx)
 	parseCtx.AllowedMentions = content.Mentions

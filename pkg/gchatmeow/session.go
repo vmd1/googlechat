@@ -3,179 +3,204 @@ package gchatmeow
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/netip"
 	"net/url"
-	"regexp"
+	"strings"
+	"syscall"
 	"time"
 )
 
 const (
-	timeout          = 90 * time.Second
-	maxRetries       = 3
-	originURL        = "https://chat.google.com"
-	latestChromeVer  = "114"
-	latestFirefoxVer = "114"
-	defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36"
+	requestTimeout = 30 * time.Second
+	requestRetries = 3
+	maxBodySize    = 32 * 1024 * 1024
+
+	// DefaultUserAgent is used for both the login web view and API requests,
+	// so that Google sees the same browser throughout. A desktop browser is
+	// required, mobile ones are redirected to the app store.
+	DefaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0"
 )
 
-var (
-	chromeVersionRegex  = regexp.MustCompile(`Chrome/\d+\.\d+\.\d+\.\d+`)
-	firefoxVersionRegex = regexp.MustCompile(`Firefox/\d+.\d+`)
-)
+// ErrNotLoggedIn means Google didn't accept the cookies.
+var ErrNotLoggedIn = errors.New("not logged in to Google Chat")
 
-type FetchResponse struct {
-	Code    int
-	Headers http.Header
-	Body    []byte
+// ErrFileTooLarge means a download exceeded the size limit.
+var ErrFileTooLarge = errors.New("file is too large")
+
+// StatusError is an unexpected HTTP status from Google.
+type StatusError struct {
+	Status int
+	Reason string
 }
 
-type Session struct {
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("unexpected HTTP status %d %s", e.Status, e.Reason)
+}
+
+func (e *StatusError) Is(target error) bool {
+	return target == ErrNotLoggedIn && e.Status == http.StatusUnauthorized
+}
+
+var chatURL = &url.URL{Scheme: "https", Host: "chat.google.com", Path: "/"}
+
+// session makes requests with the user's cookies, which are only ever sent to
+// Google hosts.
+type session struct {
 	client    *http.Client
-	proxy     *url.URL
+	external  *http.Client
+	jar       *cookiejar.Jar
 	userAgent string
-	cookies   *cookiejar.Jar
 }
 
-type NetworkError struct {
-	message string
-}
-
-func (e *NetworkError) Error() string {
-	return e.message
-}
-
-func NewSession(cookies *Cookies, proxyURL string, userAgent string) (*Session, error) {
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cookie jar: %v", err)
-	}
-
-	var proxy *url.URL
-	if proxyURL != "" {
-		proxy, err = url.Parse(proxyURL)
-		if err != nil {
-			return nil, fmt.Errorf("invalid proxy URL: %v", err)
+func newSession(cookies Cookies, userAgent string) *session {
+	jar, _ := cookiejar.New(nil) // never fails without options
+	var initial []*http.Cookie
+	for _, name := range CookieNames {
+		value := cookies.Get(name)
+		if value == "" {
+			continue
 		}
+		cookie := &http.Cookie{Name: name, Value: value, Path: "/", Secure: true}
+		if domain := CookieDomain(name); domain != chatURL.Host {
+			cookie.Domain = strings.TrimPrefix(domain, ".")
+		}
+		initial = append(initial, cookie)
 	}
-
-	if userAgent != "" {
-		userAgent = chromeVersionRegex.ReplaceAllString(userAgent, fmt.Sprintf("Chrome/%s.0.0.0", latestChromeVer))
-		userAgent = firefoxVersionRegex.ReplaceAllString(userAgent, fmt.Sprintf("Firefox/%s.0", latestFirefoxVer))
-	} else {
-		userAgent = defaultUserAgent
+	jar.SetCookies(chatURL, initial)
+	if userAgent == "" {
+		userAgent = DefaultUserAgent
 	}
-
-	googleURL, _ := url.Parse("https://chat.google.com")
-	var googleCookies []*http.Cookie
-	for name, value := range map[string]string{
-		"COMPASS": cookies.COMPASS,
-		"SSID":    cookies.SSID,
-		"SID":     cookies.SID,
-		"OSID":    cookies.OSID,
-		"HSID":    cookies.HSID,
-	} {
-		googleCookies = append(googleCookies, &http.Cookie{
-			Name:   name,
-			Value:  value,
-			Domain: "chat.google.com",
-			Path:   "/",
-		})
-	}
-	jar.SetCookies(googleURL, googleCookies)
-
-	client := &http.Client{
-		Jar: jar,
-		Transport: &http.Transport{
-			Proxy:              http.ProxyURL(proxy),
-			TLSClientConfig:    nil, // equivalent to ssl=False in Python
-			DisableCompression: true,
-		},
-		Timeout: timeout,
-	}
-
-	return &Session{
-		client:    client,
-		proxy:     proxy,
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = 90 * time.Second
+	// Links in messages are chosen by other people, so don't let them reach
+	// anything on the bridge's own network.
+	external := http.DefaultTransport.(*http.Transport).Clone()
+	external.Proxy = nil
+	external.DialContext = (&net.Dialer{Timeout: 30 * time.Second, Control: publicAddressesOnly}).DialContext
+	return &session{
+		client: &http.Client{Jar: jar, Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			} else if req.URL.Scheme != "https" {
+				return errors.New("refusing to follow insecure redirect")
+			}
+			return nil
+		}},
+		external:  &http.Client{Transport: external},
+		jar:       jar,
 		userAgent: userAgent,
-		cookies:   jar,
-	}, nil
+	}
 }
 
-func (s *Session) Fetch(ctx context.Context, method, urlStr string, params url.Values, headers http.Header, allowRedirects bool, data []byte) (*FetchResponse, error) {
-	var lastErr error
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
 
-	for retry := 0; retry < maxRetries; retry++ {
-		resp, err := s.FetchRaw(ctx, method, urlStr, params, headers, allowRedirects, data)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = &NetworkError{fmt.Sprintf("unexpected status: %d %s", resp.StatusCode, resp.Status)}
-			continue
-		}
-
-		return &FetchResponse{
-			Code:    resp.StatusCode,
-			Headers: resp.Header,
-			Body:    body,
-		}, nil
+func publicAddressesOnly(_, address string, _ syscall.RawConn) error {
+	addr, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return err
 	}
-
-	return nil, fmt.Errorf("request failed after %d attempts: %v", maxRetries, lastErr)
+	ip := addr.Addr().Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || sharedAddressSpace.Contains(ip) {
+		return fmt.Errorf("refusing to connect to non-public address %s", ip)
+	}
+	return nil
 }
 
-func (s *Session) FetchRaw(ctx context.Context, method, urlStr string, params url.Values, headers http.Header, allowRedirects bool, data []byte) (*http.Response, error) {
-	parsedURL, err := url.Parse(urlStr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid URL: %v", err)
-	}
-
-	if !regexp.MustCompile(`\.google\.com$`).MatchString(parsedURL.Host) {
-		return nil, fmt.Errorf("expected google.com domain")
-	}
-
-	if params != nil {
-		query := parsedURL.Query()
-		for key, value := range params {
-			query.Set(key, value[0])
+// Cookies returns the current values, which Google may have rotated.
+func (s *session) Cookies() (cookies Cookies) {
+	for _, cookie := range s.jar.Cookies(chatURL) {
+		if cookies.Get(cookie.Name) == "" {
+			cookies.Set(cookie.Name, cookie.Value)
 		}
-		parsedURL.RawQuery = query.Encode()
 	}
+	return
+}
 
-	req, err := http.NewRequestWithContext(ctx, method, parsedURL.String(), bytes.NewReader(data))
+func isGoogleURL(u *url.URL) bool {
+	return u.Scheme == "https" && (u.Hostname() == "google.com" || strings.HasSuffix(u.Hostname(), ".google.com"))
+}
+
+// do sends a single authenticated request. The caller must close the body.
+func (s *session) do(ctx context.Context, client *http.Client, method, rawURL string, params url.Values, headers http.Header, body []byte) (*http.Response, error) {
+	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %v", err)
+		return nil, err
 	}
-
-	if headers != nil {
-		req.Header = headers
+	if !isGoogleURL(parsed) {
+		return nil, fmt.Errorf("refusing to send credentials to non-Google URL with host %q", parsed.Host)
+	}
+	if len(params) > 0 {
+		query := parsed.Query()
+		for key, values := range params {
+			query[key] = values
+		}
+		parsed.RawQuery = query.Encode()
+	}
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, parsed.String(), reader)
+	if err != nil {
+		return nil, err
+	}
+	for key, values := range headers {
+		req.Header[http.CanonicalHeaderKey(key)] = values
 	}
 	req.Header.Set("User-Agent", s.userAgent)
-	req.Header.Set("Connection", "Keep-Alive")
-
-	client := s.client
-	if !allowRedirects {
-		client = &http.Client{
-			Jar:       s.cookies,
-			Transport: s.client.Transport,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Timeout: s.client.Timeout,
-		}
-	}
-
 	return client.Do(req)
+}
+
+type response struct {
+	Header http.Header
+	URL    *url.URL
+	Body   []byte
+}
+
+// fetch sends a request and reads the response, retrying network errors.
+func (s *session) fetch(ctx context.Context, timeout time.Duration, method, rawURL string, params url.Values, headers http.Header, body []byte) (*response, error) {
+	var lastErr error
+	for attempt := 0; attempt < requestRetries; attempt++ {
+		res, err := func() (*response, error) {
+			ctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			resp, err := s.do(ctx, s.client, method, rawURL, params, headers, body)
+			if err != nil {
+				return nil, err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return nil, &StatusError{Status: resp.StatusCode, Reason: http.StatusText(resp.StatusCode)}
+			}
+			data, err := readLimited(resp.Body, maxBodySize)
+			if err != nil {
+				return nil, err
+			}
+			return &response{Header: resp.Header, URL: resp.Request.URL, Body: data}, nil
+		}()
+		var statusErr *StatusError
+		if err == nil {
+			return res, nil
+		} else if errors.As(err, &statusErr) || ctx.Err() != nil {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("request failed after %d attempts: %w", requestRetries, lastErr)
+}
+
+func readLimited(reader io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	} else if int64(len(data)) > limit {
+		return nil, ErrFileTooLarge
+	}
+	return data, nil
 }

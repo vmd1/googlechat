@@ -1,457 +1,363 @@
 package gchatmeow
 
+// The "webchannel" (BrowserChannel) protocol simulates a socket with
+// long-polling requests. See maugclib/channel.py in the Python bridge.
+
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log"
-	"math"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
-	"go.mau.fi/util/pblite"
+	"github.com/rs/zerolog"
 
 	"go.mau.fi/mautrix-googlechat/pkg/gchatmeow/proto"
 )
 
 const (
-	channelURLBase    = "https://chat.google.com/u/0/webchannel/"
-	pushTimeout       = 60 * time.Second
-	maxReadBytes      = 1024 * 1024
-	protocolVersion   = 8
-	initialRequestRID = 10000
+	channelURL = "https://chat.google.com/u/0/webchannel/"
+	// Long-polling requests get heartbeats every 15-30 seconds.
+	pushTimeout  = 60 * time.Second
+	maxChunkSize = 16 * 1024 * 1024
 )
 
 var (
-	ErrNetworkError     = errors.New("network error")
-	ErrUnexpectedStatus = errors.New("unexpected status")
-	ErrSIDInvalid       = errors.New("SID invalid")
-	ErrSIDExpiring      = errors.New("SID expiring")
-	ErrChannelLifetime  = errors.New("channel lifetime expired")
+	// ErrSIDInvalid means events may have been missed and a sync is needed.
+	ErrSIDInvalid = errors.New("channel session ID became invalid")
+	// ErrChannelLifetime means the channel was closed because it got old.
+	ErrChannelLifetime = errors.New("channel lifetime expired")
+	// ErrRetriesExhausted means long polling kept failing.
+	ErrRetriesExhausted = errors.New("ran out of retries for long polling")
+
+	errSIDExpiring = errors.New("channel session ID is about to expire")
 )
 
-type Channel struct {
-	session          *Session
-	maxRetries       int
-	retryBackoffBase int
-	isConnected      bool
-	onConnectCalled  bool
-	chunkParser      *ChunkParser
-	sidParam         string
-	csessionidParam  string
-	aid              int
-	ofs              int
-	rid              int
-
-	// Fired when receiving data from the channel for the first time. This is only ever fired once.
-	OnConnect *Event
-	// Fired when a connection is re-established. This can be fired multiple times.
-	OnReconnect    *Event
-	OnDisconnect   *Event
-	OnReceiveArray *Event
+// Handlers receives events from Listen. The functions are called sequentially,
+// so that events stay in order.
+type Handlers struct {
+	// Connect is called when the first data arrives.
+	Connect func(ctx context.Context)
+	// Reconnect is called when data arrives again after Disconnect.
+	Reconnect  func(ctx context.Context)
+	Disconnect func(ctx context.Context, err error)
+	Event      func(ctx context.Context, evt *proto.Event)
 }
 
-type UTF16String []uint16
+type channel struct {
+	client   *Client
+	handlers Handlers
+	parser   chunkParser
 
-func NewUTF16String(s string) UTF16String {
-	return utf16.Encode([]rune(s))
+	connected     bool
+	everConnected bool
+
+	sid string
+	aid int64
+	ofs int
+	rid int
 }
 
-func (u UTF16String) String() string {
-	return string(utf16.Decode(u))
-}
-
-type ChunkParser struct {
+// chunkParser splits the response stream into chunks, which are prefixed with
+// their length in UTF-16 code units and a newline.
+type chunkParser struct {
 	buf []byte
 }
 
-func NewChunkParser() *ChunkParser {
-	return &ChunkParser{
-		buf: make([]byte, 0),
-	}
-}
-
-func (p *ChunkParser) GetChunks(newDataBytes []byte) []string {
-	var chunks []string
-	p.buf = append(p.buf, newDataBytes...)
-
+func (p *chunkParser) push(data []byte) (chunks []string, err error) {
+	p.buf = append(p.buf, data...)
 	for {
-		bufStr := string(p.buf)
-		lengthStr, after, _ := strings.Cut(bufStr, "\n")
-		length, err := strconv.Atoi(lengthStr)
-		if err != nil {
-			break
+		newline := strings.IndexByte(string(p.buf[:min(len(p.buf), 20)]), '\n')
+		if newline < 0 {
+			if len(p.buf) >= 20 {
+				return chunks, errors.New("invalid chunk length prefix")
+			}
+			return
 		}
-		utf16Str := NewUTF16String(after)
-		if len(utf16Str) < length {
-			break
+		length, err := strconv.Atoi(string(p.buf[:newline]))
+		if err != nil || length < 0 || length > maxChunkSize {
+			return chunks, errors.New("invalid chunk length prefix")
 		}
-
-		chunks = append(chunks, utf16Str[0:length].String())
-		p.buf = []byte(utf16Str[length:].String())
+		offset, units := newline+1, 0
+		for units < length {
+			if !utf8.FullRune(p.buf[offset:]) {
+				return chunks, nil
+			}
+			r, size := utf8.DecodeRune(p.buf[offset:])
+			offset += size
+			units += max(utf16.RuneLen(r), 1)
+		}
+		chunks = append(chunks, string(p.buf[newline+1:offset]))
+		p.buf = p.buf[offset:]
 	}
-
-	return chunks
 }
 
-func NewChannel(session *Session, maxRetries, retryBackoffBase int) (*Channel, error) {
-
-	return &Channel{
-		session:          session,
-		maxRetries:       maxRetries,
-		retryBackoffBase: retryBackoffBase,
-		rid:              initialRequestRID + rand.Intn(89999),
-		OnConnect:        &Event{},
-		OnReconnect:      &Event{},
-		OnDisconnect:     &Event{},
-		OnReceiveArray:   &Event{},
-	}, nil
+func uniqueID() string {
+	return strconv.FormatUint(rand.Uint64(), 36)
 }
 
-func (c *Channel) IsConnected() bool {
-	return c.isConnected
-}
-
-func (c *Channel) Listen(ctx context.Context, maxAge time.Duration) error {
+// Listen receives events until the context is cancelled or the channel fails.
+func (c *Client) Listen(ctx context.Context, maxAge time.Duration, handlers Handlers) error {
+	ch := &channel{client: c, handlers: handlers, rid: 10000 + rand.IntN(89999)}
+	if err := ch.register(ctx); err != nil {
+		return fmt.Errorf("failed to register channel: %w", err)
+	}
+	start := time.Now()
 	retries := 0
 	skipBackoff := false
-
-	csessionidParam, err := c.register(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to register: %w", err)
-	}
-	c.csessionidParam = csessionidParam
-
-	// start := time.Now()
-
-	for retries <= c.maxRetries {
-		// if time.Since(start) > maxAge {
-		// 	return ErrChannelLifetime
-		// }
-
+	var lastErr error
+	for retries <= c.MaxRetries {
+		if time.Since(start) > maxAge {
+			return ErrChannelLifetime
+		}
 		if retries > 0 && !skipBackoff {
-			backoffTime := time.Duration(pow(c.retryBackoffBase, retries)) * time.Second
-			log.Printf("Backing off for %v seconds", backoffTime)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(backoffTime):
+			case <-time.After(c.RetryBackoff << (retries - 1)):
 			}
 		}
 		skipBackoff = false
-
-		c.chunkParser = &ChunkParser{}
-
-		err := c.longPollRequest(ctx)
-		if err != nil {
-			if errors.Is(err, ErrSIDExpiring) {
-				log.Printf("Long-polling interrupted: %v", err)
-
-				csessionidParam, err = c.register(ctx)
-				if err != nil {
-					return fmt.Errorf("failed to re-register: %w", err)
-				}
-				c.csessionidParam = csessionidParam
-
-				retries++
-				skipBackoff = true
-				continue
+		ch.parser = chunkParser{}
+		err := ch.longPoll(ctx)
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case err == nil:
+			retries = 0
+		case errors.Is(err, errSIDExpiring):
+			if err = ch.register(ctx); err != nil {
+				return fmt.Errorf("failed to re-register channel: %w", err)
 			}
-
-			log.Printf("Long-polling request failed: %v", err)
 			retries++
-
-			if c.isConnected {
-				c.isConnected = false
-				c.OnDisconnect.Fire(nil)
+			skipBackoff = true
+		case errors.Is(err, ErrSIDInvalid), errors.Is(err, ErrNotLoggedIn):
+			return err
+		default:
+			lastErr = err
+			retries++
+			zerolog.Ctx(ctx).Warn().Err(err).Int("retry", retries).Msg("Long polling request failed")
+			if ch.connected {
+				ch.connected = false
+				if handlers.Disconnect != nil {
+					handlers.Disconnect(ctx, err)
+				}
 			}
-
-			continue
-		}
-
-		retries = 0
-	}
-
-	return fmt.Errorf("ran out of retries for long-polling request")
-}
-
-func (c *Channel) register(ctx context.Context) (string, error) {
-	c.sidParam = ""
-	c.aid = 0
-	c.ofs = 0
-
-	resp, err := c.session.FetchRaw(ctx, http.MethodGet, channelURLBase+"register?ignore_compass_cookie=1", nil, http.Header{
-		"Content-Type": {"application/x-protobuf"},
-	}, true, nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to send request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("%w: %d %s - %s", ErrUnexpectedStatus, resp.StatusCode, resp.Status, string(body))
-	}
-
-	for _, cookie := range resp.Cookies() {
-		if cookie.Name == "COMPASS" {
-			if strings.HasPrefix(cookie.Value, "dynamite-ui=") {
-				return cookie.Value[len("dynamite-ui="):], nil
-			}
-			log.Printf("COMPASS cookie doesn't start with dynamite-ui= (value: %s)", cookie.Value)
 		}
 	}
-
-	return "", nil
+	return fmt.Errorf("%w: %w", ErrRetriesExhausted, lastErr)
 }
 
-func (c *Channel) sendStreamEvent(ctx context.Context, request *proto.StreamEventsRequest) error {
-	params := url.Values{
-		"VER": []string{"8"},                      // channel protocol version
-		"RID": []string{fmt.Sprintf("%d", c.rid)}, // request identifier
-		"t":   []string{"1"},                      // trial
-		"SID": []string{c.sidParam},               // session ID
-		"AID": []string{strconv.Itoa(c.aid)},      // last acknowledged id
-	}
-	c.rid++
+func (ch *channel) register(ctx context.Context) error {
+	ch.sid, ch.aid, ch.ofs = "", 0, 0
+	_, err := ch.client.session.fetch(ctx, requestTimeout, http.MethodGet, channelURL+"register", url.Values{
+		"ignore_compass_cookie": {"1"},
+	}, http.Header{"Content-Type": {"application/x-protobuf"}}, nil)
+	return err
+}
 
-	// Prepare headers
-	headers := http.Header{
-		"Content-Type": []string{"application/x-www-form-urlencoded"},
-	}
-
-	protoBytes, err := pblite.Marshal(request)
-	if err != nil {
-		return fmt.Errorf("failed to marshal events request: %w", err)
-	}
-
-	jsonBody, err := json.Marshal(protoBytes)
-	if err != nil {
-		return fmt.Errorf("failed to marshal JSON body: %w", err)
-	}
-
-	// Prepare form data
-	formData := url.Values{
-		"count":     []string{"1"},
-		"ofs":       []string{fmt.Sprintf("%d", c.ofs)},
-		"req0_data": []string{string(jsonBody)},
-	}
-	c.ofs++
-
-	res, err := c.session.FetchRaw(ctx, http.MethodPost, channelURLBase+"events", params, headers, true, []byte(formData.Encode()))
+func (ch *channel) sendStreamEvent(ctx context.Context, request *proto.StreamEventsRequest) error {
+	data, err := EncodePBLite(request)
 	if err != nil {
 		return err
 	}
-	_ = res
-	return nil
-}
-
-func (c *Channel) sendInitialPing(ctx context.Context) error {
-	event := proto.PingEvent{
-		State:                      proto.PingEvent_ACTIVE,
-		ApplicationFocusState:      proto.PingEvent_FOCUS_STATE_FOREGROUND,
-		ClientInteractiveState:     proto.PingEvent_INTERACTIVE,
-		ClientNotificationsEnabled: true,
-	}
-	return c.sendStreamEvent(ctx, &proto.StreamEventsRequest{PingEvent: &event})
-}
-
-func (c *Channel) longPollRequest(ctx context.Context) error {
 	params := url.Values{
-		"VER": {strconv.Itoa(protocolVersion)},
-		"RID": {strconv.Itoa(c.rid)},
+		"VER": {"8"},
+		"RID": {strconv.Itoa(ch.rid)},
+		"t":   {"1"},
+		"SID": {ch.sid},
+		"AID": {strconv.FormatInt(ch.aid, 10)},
+	}
+	ch.rid++
+	form := url.Values{
+		"count":     {"1"},
+		"ofs":       {strconv.Itoa(ch.ofs)},
+		"req0_data": {string(data)},
+	}
+	ch.ofs++
+	_, err = ch.client.session.fetch(ctx, requestTimeout, http.MethodPost, channelURL+"events", params,
+		http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, []byte(form.Encode()))
+	return err
+}
+
+// acknowledge tells the server the session ID was received and sends the
+// initial ping.
+func (ch *channel) acknowledge(ctx context.Context) error {
+	_, err := ch.client.session.fetch(ctx, requestTimeout, http.MethodGet, channelURL+"events", url.Values{
+		"VER":  {"8"},
+		"RID":  {"rpc"},
+		"SID":  {ch.sid},
+		"AID":  {strconv.FormatInt(ch.aid, 10)},
+		"CI":   {"0"},
+		"TYPE": {"xmlhttp"},
+		"zx":   {uniqueID()},
+		"t":    {"1"},
+	}, nil, nil)
+	if err != nil {
+		return fmt.Errorf("failed to acknowledge session ID: %w", err)
+	}
+	return ch.sendStreamEvent(ctx, &proto.StreamEventsRequest{
+		PingEvent: &proto.PingEvent{
+			State:                      proto.PingEvent_ACTIVE.Enum(),
+			ApplicationFocusState:      proto.PingEvent_FOCUS_STATE_FOREGROUND.Enum(),
+			ClientInteractiveState:     proto.PingEvent_INTERACTIVE.Enum(),
+			ClientNotificationsEnabled: ptr(true),
+		},
+	})
+}
+
+func ptr[T any](val T) *T { return &val }
+
+func parseSIDResponse(response string) (string, error) {
+	// [[0,["c","SID_HERE","",8,12]]]
+	var data [][]any
+	if err := json.Unmarshal([]byte(response), &data); err != nil {
+		return "", err
+	}
+	if len(data) > 0 && len(data[0]) > 1 {
+		if inner, ok := data[0][1].([]any); ok && len(inner) > 1 {
+			if sid, ok := inner[1].(string); ok && sid != "" {
+				return sid, nil
+			}
+		}
+	}
+	return "", errors.New("unexpected session ID response format")
+}
+
+func (ch *channel) longPoll(ctx context.Context) error {
+	params := url.Values{
+		"VER": {"8"},
+		"RID": {strconv.Itoa(ch.rid)},
 		"t":   {"1"},
 		"zx":  {uniqueID()},
 	}
-
-	if c.sidParam == "" {
+	if ch.sid == "" {
 		params.Set("CVER", "22")
 		params.Set("$req", "count=1&ofs=0&req0_data=%5B%5D")
 		params.Set("SID", "null")
-		c.rid++
+		ch.rid++
 	} else {
 		params.Set("CI", "0")
 		params.Set("TYPE", "xmlhttp")
 		params.Set("RID", "rpc")
-		params.Set("AID", strconv.Itoa(c.aid))
-		params.Set("SID", c.sidParam)
+		params.Set("AID", strconv.FormatInt(ch.aid, 10))
+		params.Set("SID", ch.sid)
 	}
 
-	resp, err := c.session.FetchRaw(ctx, http.MethodGet, channelURLBase+"events", params, http.Header{
-		"referer": {"https://chat.google.com/"},
-	}, true, nil)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	watchdog := time.AfterFunc(pushTimeout, cancel)
+	defer watchdog.Stop()
+
+	resp, err := ch.client.session.do(reqCtx, ch.client.session.client, http.MethodGet, channelURL+"events", params, http.Header{
+		"Referer": {"https://chat.google.com/"},
+	}, nil)
 	if err != nil {
-		if err == context.DeadlineExceeded {
-			return fmt.Errorf("%w: request timed out", ErrNetworkError)
-		}
-		return fmt.Errorf("%w: %v", ErrNetworkError, err)
+		return fmt.Errorf("long polling request failed: %w", err)
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode == http.StatusBadRequest {
-			if resp.Status == "Unknown SID" || strings.Contains(string(body), "Unknown SID") {
-				return ErrSIDInvalid
-			}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusBadRequest && (strings.Contains(resp.Status, "Unknown SID") || strings.Contains(string(body), "Unknown SID")) {
+			return ErrSIDInvalid
 		}
-		return fmt.Errorf("%w: %d %s - %s", ErrUnexpectedStatus, resp.StatusCode, resp.Status, string(body))
+		return &StatusError{Status: resp.StatusCode, Reason: http.StatusText(resp.StatusCode)}
 	}
 
-	if initialResp := resp.Header.Get("X-HTTP-Initial-Response"); initialResp != "" {
-		sid, err := parseSIDResponse(initialResp)
+	if initial := resp.Header.Get("X-HTTP-Initial-Response"); initial != "" {
+		sid, err := parseSIDResponse(initial)
 		if err != nil {
-			return fmt.Errorf("failed to parse SID response: %w", err)
+			return err
 		}
-
-		if c.sidParam != sid {
-			c.sidParam = sid
-			c.aid = 0
-			c.ofs = 0
-
-			params := url.Values{
-				"VER":  []string{"8"},
-				"RID":  []string{"rpc"},
-				"SID":  []string{c.sidParam},
-				"AID":  []string{strconv.Itoa(c.aid)},
-				"CI":   []string{"0"},
-				"TYPE": []string{"xmlhttp"},
-				"zx":   []string{uniqueID()},
-				"t":    []string{"1"},
-			}
-
-			if _, err := c.session.FetchRaw(ctx, http.MethodGet, channelURLBase+"events", params, nil, true, nil); err != nil {
-				return fmt.Errorf("failed to acknowledge sid")
-			}
-
-			if err := c.sendInitialPing(ctx); err != nil {
-				return fmt.Errorf("failed to send initial ping: %w", err)
+		if ch.sid != sid {
+			ch.sid, ch.aid, ch.ofs = sid, 0, 0
+			if err = ch.acknowledge(reqCtx); err != nil {
+				return err
 			}
 		}
 	}
 
-	reader := resp.Body
-	buffer := make([]byte, maxReadBytes)
-
+	buffer := make([]byte, 64*1024)
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			n, err := reader.Read(buffer)
-			if err != nil {
-				if err == io.EOF {
-					return nil
-				}
-				if strings.Contains(err.Error(), "use of closed network connection") {
-					return ErrSIDExpiring
-				}
-				return fmt.Errorf("%w: %v", ErrNetworkError, err)
+		watchdog.Reset(pushTimeout)
+		n, err := resp.Body.Read(buffer)
+		// The time spent handling events shouldn't count against the server.
+		watchdog.Stop()
+		if n > 0 {
+			if pushErr := ch.onData(ctx, buffer[:n]); pushErr != nil {
+				return pushErr
 			}
-
-			if err := c.onPushData(buffer[:n]); err != nil {
-				return fmt.Errorf("failed to process push data: %w", err)
-			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		} else if errors.Is(err, io.ErrUnexpectedEOF) {
+			return errSIDExpiring
+		} else if err != nil {
+			return fmt.Errorf("failed to read push data: %w", err)
 		}
 	}
 }
 
-func (c *Channel) onPushData(dataBytes []byte) error {
-	// Log received chunk
-	log.Printf("[gchatmeow:channel] received chunk (%d): %s", len(dataBytes), string(dataBytes))
-
-	// Process chunks
-	chunks := c.chunkParser.GetChunks(dataBytes)
-
+func (ch *channel) onData(ctx context.Context, data []byte) error {
+	chunks, err := ch.parser.push(data)
+	if err != nil {
+		return err
+	}
 	for _, chunk := range chunks {
-		// Handle connection state
-		if !c.isConnected {
-			if c.onConnectCalled {
-				c.isConnected = true
-				c.OnReconnect.Fire(nil)
-			} else {
-				log.Printf("[gchatmeow:channel] marking as connected")
-				c.onConnectCalled = true
-				c.isConnected = true
-				c.OnConnect.Fire(nil)
+		if !ch.connected {
+			ch.connected = true
+			if !ch.everConnected {
+				ch.everConnected = true
+				if ch.handlers.Connect != nil {
+					ch.handlers.Connect(ctx)
+				}
+			} else if ch.handlers.Reconnect != nil {
+				ch.handlers.Reconnect(ctx)
 			}
 		}
-
-		// Parse the container array
-		var containerArray [][]interface{}
-		if err := json.Unmarshal([]byte(chunk), &containerArray); err != nil {
-			log.Printf("[gchatmeow:channel] failed to unmarshal chunk: %#v", chunk)
-			return fmt.Errorf("failed to unmarshal chunk: %w", err)
+		var container [][]json.RawMessage
+		if err = json.Unmarshal([]byte(chunk), &container); err != nil {
+			return fmt.Errorf("failed to parse chunk: %w", err)
 		}
-
-		// Process each inner array
-		for _, innerArray := range containerArray {
-			// Ensure the inner array has exactly 2 elements
-			if len(innerArray) != 2 {
-				return fmt.Errorf("invalid inner array length: expected 2, got %d", len(innerArray))
+		for _, inner := range container {
+			if len(inner) != 2 {
+				return fmt.Errorf("unexpected array of length %d in chunk", len(inner))
 			}
-
-			// Extract array ID and data array
-			arrayID, ok := innerArray[0].(float64)
-			if !ok {
-				return fmt.Errorf("array ID is not a number")
+			var arrayID int64
+			if err = json.Unmarshal(inner[0], &arrayID); err != nil {
+				return fmt.Errorf("invalid array ID in chunk: %w", err)
 			}
-
-			dataArray := innerArray[1]
-
-			log.Printf("[gchatmeow:channel] inner data array with id %#v: %#v", arrayID, dataArray)
-
-			// Fire receive array event
-			c.OnReceiveArray.Fire(dataArray)
-
-			// Update last array ID
-			c.aid = int(math.Round(arrayID))
+			ch.onArray(ctx, inner[1])
+			ch.aid = arrayID
 		}
 	}
-
 	return nil
 }
 
-func uniqueID() string {
-	// Implementation of _unique_id from Python code
-	return base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%d", rand.Int63())))
-}
-
-func parseSIDResponse(response string) (string, error) {
-	var data []interface{}
-	if err := json.Unmarshal([]byte(response), &data); err != nil {
-		return "", err
+func (ch *channel) onArray(ctx context.Context, data json.RawMessage) {
+	var array []json.RawMessage
+	if err := json.Unmarshal(data, &array); err != nil || len(array) == 0 {
+		return
 	}
-
-	if len(data) < 1 {
-		return "", errors.New("invalid SID response format")
+	if string(array[0]) == `"noop"` {
+		return
 	}
-
-	arr, ok := data[0].([]interface{})
-	if !ok || len(arr) < 2 {
-		return "", errors.New("invalid SID response array format")
+	var resp proto.StreamEventsResponse
+	if err := DecodePBLite(array[0], &resp); err != nil {
+		zerolog.Ctx(ctx).Debug().Err(err).Msg("Ignoring undecodable channel array")
+		return
 	}
-
-	sid, ok := arr[1].([]interface{})[1].(string)
-	if !ok {
-		return "", errors.New("invalid SID format in response")
+	for _, evt := range SplitEventBodies(resp.GetEvent()) {
+		if ch.handlers.Event != nil {
+			ch.handlers.Event(ctx, evt)
+		}
 	}
-
-	return sid, nil
-}
-
-func pow(base, exp int) int {
-	result := 1
-	for i := 0; i < exp; i++ {
-		result *= base
-	}
-	return result
 }

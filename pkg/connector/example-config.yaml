@@ -1,0 +1,11 @@
+# Displayname template for Google Chat users.
+# Available variables: .FullName .FirstName .LastName .Email
+displayname_template: '{{.FullName}}'
+# User agent for the login web view and all requests. Empty means a built-in
+# desktop browser user agent.
+user_agent: ''
+# How many of the most recently active chats to create rooms for at login.
+# Older chats get a room when a new message arrives.
+initial_chat_sync: 20
+# How many replies to fetch per thread during the initial backfill.
+thread_reply_limit: 100

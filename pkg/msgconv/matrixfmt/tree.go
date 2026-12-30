@@ -65,11 +65,13 @@ func (b BodyRange) TruncateEnd(maxEnd int) *BodyRange {
 func (b BodyRange) Proto() *proto.Annotation {
 	metadata := b.Value.Proto()
 	typ := proto.AnnotationType_FORMAT_DATA
-	_, ok := metadata.(*proto.Annotation_UserMentionMetadata)
-	if ok {
+	switch metadata.(type) {
+	case *proto.Annotation_UserMentionMetadata:
 		typ = proto.AnnotationType_USER_MENTION
+	case *proto.Annotation_UrlMetadata:
+		typ = proto.AnnotationType_URL
 	}
-	return gchatfmt.MakeAnnotationFromMetadata(typ, int32(b.Start), int32(b.Length), b.Value.Proto())
+	return gchatfmt.MakeAnnotationFromMetadata(typ, int32(b.Start), int32(b.Length), metadata)
 }
 
 // LinkedRangeTree is a linked tree of formatting entities.

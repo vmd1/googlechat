@@ -2,186 +2,384 @@ package connector
 
 import (
 	"context"
-	"log"
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/variationselector"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-googlechat/pkg/gchatmeow/proto"
 )
 
-func (c *GChatClient) makeEventMeta(evt *proto.Event, typ bridgev2.RemoteEventType, senderId string, ts int64) simplevent.EventMeta {
-	return simplevent.EventMeta{
-		Type:      typ,
-		PortalKey: c.makePortalKey(evt),
-		Sender: bridgev2.EventSender{
-			IsFromMe:    senderId == string(c.userLogin.ID),
-			SenderLogin: networkid.UserLoginID(senderId),
-			Sender:      networkid.UserID(senderId),
-		},
-		CreatePortal: typ == bridgev2.RemoteEventMessage,
-		Timestamp:    time.UnixMicro(ts),
-		StreamOrder:  ts,
-	}
+const typingTimeout = 6 * time.Second
+
+func (c *Client) queue(evt bridgev2.RemoteEvent) {
+	c.login.QueueRemoteEvent(evt)
 }
 
-func (c *GChatClient) onStreamEvent(ctx context.Context, raw any) {
-	evt, ok := raw.(*proto.Event)
-	if !ok {
-		log.Printf("[connector:handlegchat] can't handle stream event that isn't an event: %#v", raw)
+func eventGroupID(evt *proto.Event) *proto.GroupId {
+	body := evt.GetBody()
+	if typing := body.GetTypingStateChanged(); typing != nil {
+		if group := typing.GetContext().GetGroupId(); group != nil {
+			return group
+		}
+		return typing.GetContext().GetTopicId().GetGroupId()
+	}
+	if group := evt.GetGroupId(); group != nil {
+		return group
+	} else if receipts := body.GetReadReceiptChanged(); receipts != nil {
+		return receipts.GetGroupId()
+	}
+	return body.GetGroupViewed().GetGroupId()
+}
+
+// handleEvent turns a Google Chat event into bridge events.
+func (c *Client) handleEvent(ctx context.Context, evt *proto.Event) {
+	portal := portalID(eventGroupID(evt))
+	if portal == "" {
 		return
 	}
-
-	switch evt.Type {
-	case proto.Event_MESSAGE_POSTED:
-		msg := evt.Body.GetMessagePosted().Message
-		if msg.MessageType != proto.Message_SYSTEM_MESSAGE {
-			c.userLogin.Bridge.QueueRemoteEvent(c.userLogin, &simplevent.Message[*proto.Message]{
-				EventMeta:          c.makeEventMeta(evt, bridgev2.RemoteEventMessage, msg.Creator.UserId.Id, msg.CreateTime),
-				ID:                 networkid.MessageID(msg.Id.MessageId),
-				Data:               msg,
-				ConvertMessageFunc: c.msgConv.ToMatrix,
-			})
+	key := c.portalKey(portal)
+	revision := evt.GetGroupRevision().GetTimestamp()
+	meta := func(typ bridgev2.RemoteEventType, sender string, ts int64) simplevent.EventMeta {
+		m := simplevent.EventMeta{
+			Type:        typ,
+			PortalKey:   key,
+			Timestamp:   micros(ts),
+			StreamOrder: ts,
+			LogContext: func(z zerolog.Context) zerolog.Context {
+				return z.Str("sender_id", sender).Int64("gc_timestamp", ts)
+			},
 		}
-	case proto.Event_MESSAGE_UPDATED:
-		msg := evt.Body.GetMessagePosted().Message
-		eventMeta := c.makeEventMeta(evt, bridgev2.RemoteEventEdit, msg.Creator.UserId.Id, msg.LastEditTime)
-		c.userLogin.Bridge.QueueRemoteEvent(c.userLogin, &simplevent.Message[*proto.Message]{
-			EventMeta:       eventMeta,
-			ID:              networkid.MessageID(msg.Id.MessageId),
-			TargetMessage:   networkid.MessageID(msg.Id.MessageId),
-			Data:            msg,
-			ConvertEditFunc: c.ConvertEdit,
-		})
-	case proto.Event_MESSAGE_DELETED:
-		msg := evt.Body.GetMessageDeleted()
-		eventMeta := c.makeEventMeta(evt, bridgev2.RemoteEventMessageRemove, "", msg.Timestamp)
-		c.userLogin.Bridge.QueueRemoteEvent(c.userLogin, &simplevent.Message[*proto.Message]{
-			EventMeta:     eventMeta,
-			TargetMessage: networkid.MessageID(msg.MessageId.MessageId),
-		})
-	case proto.Event_TYPING_STATE_CHANGED:
-		state := evt.Body.GetTypingStateChanged()
-		c.userLogin.Bridge.QueueRemoteEvent(c.userLogin, &simplevent.Typing{
-			EventMeta: c.makeEventMeta(evt, bridgev2.RemoteEventTyping, state.UserId.Id, state.StartTimestampUsec),
-		})
-	case proto.Event_READ_RECEIPT_CHANGED:
-		changed := evt.Body.GetReadReceiptChanged()
-		if changed != nil {
-			receipts := changed.ReadReceiptSet.ReadReceipts
-			for _, receipt := range receipts {
-				c.userLogin.Bridge.QueueRemoteEvent(c.userLogin, &simplevent.Receipt{
-					EventMeta: c.makeEventMeta(evt, bridgev2.RemoteEventReadReceipt, receipt.User.UserId.Id, receipt.ReadTimeMicros),
-					ReadUpTo:  time.UnixMicro(receipt.ReadTimeMicros),
-				})
+		if sender != "" {
+			m.Sender = c.eventSender(sender)
+		}
+		if revision > 0 {
+			m.PostHandleFunc = func(ctx context.Context, portal *bridgev2.Portal) {
+				metadata := portal.Metadata.(*PortalMetadata)
+				if portal.MXID != "" && revision > metadata.Revision {
+					metadata.Revision = revision
+					if err := portal.Save(ctx); err != nil {
+						zerolog.Ctx(ctx).Err(err).Msg("Failed to save portal revision")
+					}
+				}
 			}
 		}
-	case proto.Event_GROUP_UPDATED:
-		c.handleGroupUpdated(ctx, evt)
-	case proto.Event_MEMBERSHIP_CHANGED:
-		c.handleMembershipChanged(ctx, evt)
+		return m
 	}
 
-	c.setPortalRevision(ctx, evt)
-
-	c.handleReaction(ctx, evt)
+	switch body := evt.GetBody().GetType().(type) {
+	case *proto.Event_EventBody_MessagePosted:
+		msg := body.MessagePosted.GetMessage()
+		c.handleMessage(ctx, msg, evt.GetBody().GetEventType() == proto.Event_MESSAGE_UPDATED || evt.GetType() == proto.Event_MESSAGE_UPDATED, meta)
+	case *proto.Event_EventBody_MessageDeleted:
+		deleted := body.MessageDeleted
+		c.queue(&simplevent.MessageRemove{
+			EventMeta:     meta(bridgev2.RemoteEventMessageRemove, "", deleted.GetTimestamp()),
+			TargetMessage: networkid.MessageID(deleted.GetMessageId().GetMessageId()),
+		})
+	case *proto.Event_EventBody_MessageReaction:
+		reaction := body.MessageReaction
+		emoji := reaction.GetEmoji().GetUnicode()
+		if emoji == "" {
+			// Custom emoji aren't supported.
+			return
+		}
+		typ := bridgev2.RemoteEventReaction
+		if reaction.GetType() == proto.MessageReactionEvent_REMOVE {
+			typ = bridgev2.RemoteEventReactionRemove
+		}
+		c.queue(&simplevent.Reaction{
+			EventMeta:     meta(typ, reaction.GetUserId().GetId(), reaction.GetTimestamp()),
+			TargetMessage: networkid.MessageID(reaction.GetMessageId().GetMessageId()),
+			EmojiID:       networkid.EmojiID(variationselector.Remove(emoji)),
+			Emoji:         variationselector.Add(emoji),
+		})
+	case *proto.Event_EventBody_ReadReceiptChanged:
+		for _, receipt := range body.ReadReceiptChanged.GetReadReceiptSet().GetReadReceipts() {
+			c.queueReceipt(key, receipt.GetUser().GetUserId().GetId(), receipt.GetReadTimeMicros())
+		}
+	case *proto.Event_EventBody_GroupViewed:
+		c.queueReceipt(key, c.selfID(), body.GroupViewed.GetViewTime())
+	case *proto.Event_EventBody_TypingStateChanged:
+		typing := body.TypingStateChanged
+		userID := typing.GetUserId().GetId()
+		if userID == "" || userID == c.selfID() {
+			return
+		}
+		timeout := typingTimeout
+		if typing.GetState() != proto.TypingState_TYPING {
+			timeout = 0
+		}
+		c.queue(&simplevent.Typing{
+			EventMeta: meta(bridgev2.RemoteEventTyping, userID, 0),
+			Timeout:   timeout,
+		})
+	case *proto.Event_EventBody_MembershipChanged:
+		membership := body.MembershipChanged.GetNewMembership()
+		userID := membership.GetId().GetMemberId().GetUserId().GetId()
+		var change event.Membership
+		switch membership.GetMembershipState() {
+		case proto.MembershipState_MEMBER_JOINED:
+			change = event.MembershipJoin
+		case proto.MembershipState_MEMBER_INVITED:
+			change = event.MembershipInvite
+		case proto.MembershipState_MEMBER_NOT_A_MEMBER:
+			change = event.MembershipLeave
+		default:
+			return
+		}
+		c.queueMemberChange(ctx, meta(bridgev2.RemoteEventChatInfoChange, "", revision), []string{userID}, change)
+	case *proto.Event_EventBody_GroupUpdated:
+		updated := body.GroupUpdated.GetNew()
+		if updated == nil || isDM(portal) {
+			return
+		}
+		info := &bridgev2.ChatInfo{Avatar: c.avatar(updated.GetAvatarUrl())}
+		if name := updated.GetName(); name != "" {
+			info.Name = &name
+		}
+		if details := updated.GetGroupDetails(); details != nil {
+			topic := details.GetDescription()
+			info.Topic = &topic
+		}
+		if info.Name == nil && info.Topic == nil && info.Avatar == nil {
+			return
+		}
+		c.queue(&simplevent.ChatInfoChange{
+			EventMeta:      meta(bridgev2.RemoteEventChatInfoChange, "", revision),
+			ChatInfoChange: &bridgev2.ChatInfoChange{ChatInfo: info},
+		})
+	}
 }
 
-func (c *GChatClient) handleReaction(ctx context.Context, evt *proto.Event) {
-	reaction := evt.Body.GetMessageReaction()
-	if reaction == nil {
+func (c *Client) queueReceipt(key networkid.PortalKey, userID string, readTime int64) {
+	if userID == "" || readTime <= 0 {
 		return
 	}
-
-	var eventType bridgev2.RemoteEventType
-	if reaction.GetType() == proto.MessageReactionEvent_ADD {
-		eventType = bridgev2.RemoteEventReaction
-	} else {
-		eventType = bridgev2.RemoteEventReactionRemove
-
-	}
-
-	sender := reaction.UserId.GetId()
-	messageId := reaction.MessageId.GetMessageId()
-	eventMeta := c.makeEventMeta(evt, eventType, sender, reaction.Timestamp)
-	eventMeta.LogContext = func(c zerolog.Context) zerolog.Context {
-		return c.
-			Str("message_id", messageId).
-			Str("sender", sender).
-			Str("emoji", reaction.Emoji.GetUnicode()).
-			Str("type", reaction.GetType().String())
-	}
-	c.userLogin.Bridge.QueueRemoteEvent(c.userLogin, &simplevent.Reaction{
-		EventMeta:     eventMeta,
-		EmojiID:       networkid.EmojiID(reaction.Emoji.GetUnicode()),
-		Emoji:         reaction.Emoji.GetUnicode(),
-		TargetMessage: networkid.MessageID(messageId),
+	c.queue(&simplevent.Receipt{
+		EventMeta: simplevent.EventMeta{
+			Type:      bridgev2.RemoteEventReadReceipt,
+			PortalKey: key,
+			Sender:    c.eventSender(userID),
+			Timestamp: micros(readTime),
+		},
+		ReadUpTo: micros(readTime),
 	})
 }
 
-func (c *GChatClient) handleGroupUpdated(ctx context.Context, evt *proto.Event) {
-	new := evt.Body.GetGroupUpdated().New
-	if new == nil || (new.Name == "" && new.AvatarUrl == "") {
+func (c *Client) queueMemberChange(ctx context.Context, meta simplevent.EventMeta, userIDs []string, membership event.Membership) {
+	users, err := c.getUsers(ctx, userIDs, false)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get changed members")
+	}
+	members := bridgev2.ChatMemberMap{}
+	for _, userID := range userIDs {
+		if userID == "" {
+			continue
+		}
+		members.Set(bridgev2.ChatMember{
+			EventSender: c.eventSender(userID),
+			Membership:  membership,
+			UserInfo:    c.userInfo(users[userID]),
+		})
+	}
+	if len(members) == 0 {
 		return
 	}
-	c.userLogin.Bridge.QueueRemoteEvent(c.userLogin, &simplevent.ChatInfoChange{
-		EventMeta: c.makeEventMeta(evt, bridgev2.RemoteEventChatInfoChange, "", evt.GetGroupRevision().Timestamp),
+	c.queue(&simplevent.ChatInfoChange{
+		EventMeta: meta,
 		ChatInfoChange: &bridgev2.ChatInfoChange{
-			ChatInfo: &bridgev2.ChatInfo{
-				Name:   &new.Name,
-				Avatar: c.makeAvatar(new.AvatarUrl),
-			},
+			MemberChanges: &bridgev2.ChatMemberList{MemberMap: members},
 		},
 	})
 }
 
-func (c *GChatClient) handleMembershipChanged(ctx context.Context, evt *proto.Event) {
-	userId := evt.Body.GetMembershipChanged().NewMembership.Id.MemberId.GetUserId().Id
-	member := bridgev2.ChatMember{
-		EventSender: bridgev2.EventSender{
-			IsFromMe: userId == string(c.userLogin.ID),
-			Sender:   networkid.UserID(userId),
-		},
+type metaFunc func(typ bridgev2.RemoteEventType, sender string, ts int64) simplevent.EventMeta
+
+// handleSystemMessage handles the messages which describe changes to a chat.
+// It returns false if the message should be bridged as a normal one.
+func (c *Client) handleSystemMessage(ctx context.Context, msg *proto.Message, meta metaFunc) bool {
+	if msg.GetMessageType() != proto.Message_SYSTEM_MESSAGE || len(msg.GetAnnotations()) != 1 {
+		return false
 	}
-	switch evt.Body.GetMembershipChanged().NewMembership.MembershipState {
-	case proto.MembershipState_MEMBER_JOINED:
-		member.Membership = event.MembershipJoin
-	case proto.MembershipState_MEMBER_NOT_A_MEMBER:
-		member.Membership = event.MembershipLeave
-		// case proto.MembershipState_MEMBER_INVITED:
-		// 	member.Membership = event.MembershipInvite
+	eventMeta := meta(bridgev2.RemoteEventChatInfoChange, msg.GetCreator().GetUserId().GetId(), msg.GetCreateTime())
+	switch update := msg.GetAnnotations()[0].GetMetadata().(type) {
+	case *proto.Annotation_RoomUpdated:
+		info := &bridgev2.ChatInfo{}
+		if name := update.RoomUpdated.GetRenameMetadata().GetNewName(); name != "" {
+			info.Name = &name
+		} else if details := update.RoomUpdated.GetGroupDetailsMetadata(); details != nil {
+			topic := details.GetNewGroupDetails().GetDescription()
+			info.Topic = &topic
+		} else {
+			return false
+		}
+		c.queue(&simplevent.ChatInfoChange{EventMeta: eventMeta, ChatInfoChange: &bridgev2.ChatInfoChange{ChatInfo: info}})
+	case *proto.Annotation_MembershipChanged:
+		var userIDs []string
+		for _, member := range update.MembershipChanged.GetAffectedMembers() {
+			userIDs = append(userIDs, member.GetUserId().GetId())
+		}
+		var membership event.Membership
+		switch update.MembershipChanged.GetType() {
+		case proto.MembershipChangedMetadata_JOINED, proto.MembershipChangedMetadata_ADDED, proto.MembershipChangedMetadata_BOT_ADDED:
+			membership = event.MembershipJoin
+		case proto.MembershipChangedMetadata_INVITED:
+			membership = event.MembershipInvite
+		case proto.MembershipChangedMetadata_LEFT, proto.MembershipChangedMetadata_REMOVED,
+			proto.MembershipChangedMetadata_BOT_REMOVED, proto.MembershipChangedMetadata_KICKED_DUE_TO_OTR_CONFLICT:
+			membership = event.MembershipLeave
+		default:
+			return true
+		}
+		c.queueMemberChange(ctx, eventMeta, userIDs, membership)
+	default:
+		return false
 	}
-	memberMap := map[networkid.UserID]bridgev2.ChatMember{}
-	memberMap[networkid.UserID(userId)] = member
-	ts := time.Now().UnixMicro()
-	if evt.GetGroupRevision() != nil {
-		ts = evt.GetGroupRevision().Timestamp
+	return true
+}
+
+func (c *Client) handleMessage(ctx context.Context, msg *proto.Message, isEdit bool, meta metaFunc) {
+	msgID := msg.GetId().GetMessageId()
+	sender := msg.GetCreator().GetUserId().GetId()
+	if msgID == "" || sender == "" {
+		return
 	}
-	c.userLogin.Bridge.QueueRemoteEvent(c.userLogin, &simplevent.ChatInfoChange{
-		EventMeta: c.makeEventMeta(evt, bridgev2.RemoteEventChatInfoChange, "", ts),
-		ChatInfoChange: &bridgev2.ChatInfoChange{
-			MemberChanges: &bridgev2.ChatMemberList{
-				MemberMap: memberMap,
+	if !isEdit {
+		if c.handleSystemMessage(ctx, msg, meta) {
+			return
+		}
+		eventMeta := meta(bridgev2.RemoteEventMessage, sender, msg.GetCreateTime())
+		eventMeta.CreatePortal = true
+		c.queue(&simplevent.Message[*proto.Message]{
+			EventMeta:     eventMeta,
+			ID:            networkid.MessageID(msgID),
+			TransactionID: networkid.TransactionID(msg.GetLocalId()),
+			Data:          msg,
+			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, msg *proto.Message) (*bridgev2.ConvertedMessage, error) {
+				return c.convertMessage(ctx, portal, intent, msg)
 			},
-		},
+		})
+		return
+	}
+	editTime := msg.GetLastEditTime()
+	if editTime == 0 {
+		editTime = msg.GetLastUpdateTime()
+	}
+	c.queue(&simplevent.Message[*proto.Message]{
+		EventMeta:       meta(bridgev2.RemoteEventEdit, sender, editTime),
+		ID:              networkid.MessageID(msgID),
+		TargetMessage:   networkid.MessageID(msgID),
+		Data:            msg,
+		ConvertEditFunc: c.convertEdit,
 	})
 }
 
-func (c *GChatClient) ConvertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, msg *proto.Message) (*bridgev2.ConvertedEdit, error) {
-	cm, err := c.msgConv.ToMatrix(ctx, portal, intent, msg)
+func messageMetadata(msg *proto.Message) *MessageMetadata {
+	topic := msg.GetId().GetParentId().GetTopicId().GetTopicId()
+	if topic == "" {
+		topic = msg.GetId().GetMessageId()
+	}
+	meta := &MessageMetadata{TopicID: topic, LastEditTime: msg.GetLastEditTime()}
+	for _, annotation := range msg.GetAnnotations() {
+		if annotation.GetUploadMetadata() != nil {
+			meta.HasAttachments = true
+		}
+	}
+	return meta
+}
+
+func (c *Client) convertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, msg *proto.Message) (*bridgev2.ConvertedMessage, error) {
+	converted, err := c.msgConv.ToMatrix(ctx, portal, intent, msg)
 	if err != nil {
 		return nil, err
 	}
+	for _, part := range converted.Parts {
+		part.DBMetadata = messageMetadata(msg)
+	}
+	return converted, nil
+}
 
-	editPart := cm.Parts[len(cm.Parts)-1].ToEditPart(existing[len(existing)-1])
-	editPart.Part.EditCount++
+// convertEdit updates the text of a message. Attachments can't be changed in
+// Google Chat, so the other parts are left alone.
+func (c *Client) convertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, msg *proto.Message) (*bridgev2.ConvertedEdit, error) {
+	if len(existing) == 0 {
+		return nil, bridgev2.ErrIgnoringRemoteEvent
+	}
+	editTime := msg.GetLastEditTime()
+	for _, part := range existing {
+		if meta, ok := part.Metadata.(*MessageMetadata); ok && editTime != 0 && meta.LastEditTime >= editTime {
+			return nil, bridgev2.ErrIgnoringRemoteEvent
+		}
+	}
+	textOnly := msg
+	if msg.GetTextBody() == "" {
+		return nil, bridgev2.ErrIgnoringRemoteEvent
+	}
+	// Don't download the files again.
+	converted, err := c.msgConv.ToMatrix(ctx, portal, intent, &proto.Message{
+		Id:          textOnly.Id,
+		TextBody:    textOnly.TextBody,
+		Annotations: textAnnotations(textOnly.GetAnnotations()),
+	})
+	if err != nil {
+		return nil, err
+	}
+	content := converted.Parts[0].Content
+	var target *database.Message
+	for _, part := range existing {
+		if part.PartID == "" {
+			target = part
+		}
+	}
+	if target == nil {
+		return nil, bridgev2.ErrIgnoringRemoteEvent
+	}
+	if meta, ok := target.Metadata.(*MessageMetadata); ok {
+		meta.LastEditTime = editTime
+		// A text with one attachment was merged into a caption, which has to
+		// be edited as such.
+		if meta.HasAttachments && len(existing) == 1 {
+			original, err := c.msgConv.ToMatrix(ctx, portal, intent, msg)
+			if err != nil {
+				return nil, err
+			}
+			content = original.Parts[0].Content
+		}
+	}
+	return &bridgev2.ConvertedEdit{ModifiedParts: []*bridgev2.ConvertedEditPart{{
+		Part:    target,
+		Type:    event.EventMessage,
+		Content: content,
+	}}}, nil
+}
 
-	return &bridgev2.ConvertedEdit{
-		ModifiedParts: []*bridgev2.ConvertedEditPart{editPart},
-	}, nil
+func textAnnotations(annotations []*proto.Annotation) (out []*proto.Annotation) {
+	for _, annotation := range annotations {
+		if annotation.GetChipRenderType() == proto.Annotation_DO_NOT_RENDER && annotation.GetUploadMetadata() == nil {
+			out = append(out, annotation)
+		}
+	}
+	return
+}
+
+func (c *Client) resolveGoogleMention(ctx context.Context, userID string) id.UserID {
+	if userID == "" {
+		return ""
+	}
+	if login := c.main.Bridge.GetCachedUserLoginByID(networkid.UserLoginID(userID)); login != nil {
+		return login.UserMXID
+	}
+	ghost, err := c.main.Bridge.GetGhostByID(ctx, networkid.UserID(userID))
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get mentioned ghost")
+		return ""
+	}
+	return ghost.Intent.GetMXID()
 }
