@@ -268,6 +268,9 @@ func (c *Client) handleMessage(ctx context.Context, msg *proto.Message, isEdit b
 		})
 		return
 	}
+	if sent, ok := c.sentEdits.Load(msgID); ok && sender == c.selfID() && sent == msg.GetTextBody() {
+		return
+	}
 	editTime := msg.GetLastEditTime()
 	if editTime == 0 {
 		editTime = msg.GetLastUpdateTime()

@@ -41,6 +41,10 @@ type Client struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
+	// sentEdits holds the text of edits made from Matrix, by message ID, as
+	// their echo can arrive before the edit request has returned.
+	sentEdits sync.Map
+
 	usersLock sync.Mutex
 	users     map[string]*proto.User
 }

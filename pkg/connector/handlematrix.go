@@ -183,6 +183,7 @@ func (c *Client) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixEdit)
 	if err != nil {
 		return err
 	}
+	c.sentEdits.Store(string(target.ID), text)
 	resp, err := c.api.EditMessage(ctx, &proto.EditMessageRequest{
 		MessageId:   targetID,
 		TextBody:    &text,
