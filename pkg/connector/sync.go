@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"time"
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
@@ -17,6 +18,10 @@ const (
 	catchUpPageSize     = 100
 	defaultCatchUpLimit = 500
 	maxCatchUpPages     = 50
+
+	// Room version 12 derives room IDs from the create event, so two rooms
+	// made by the bridge bot in the same millisecond get the same ID.
+	roomCreationInterval = 500 * time.Millisecond
 )
 
 func wantChat(item *proto.WorldItemLite) bool {
@@ -96,6 +101,13 @@ func (c *Client) sync(ctx context.Context) (missed bool) {
 			meta.Revision = revision
 			return true
 		})
+		if !exists {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(roomCreationInterval):
+			}
+		}
 		c.login.QueueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type:         bridgev2.RemoteEventChatResync,
